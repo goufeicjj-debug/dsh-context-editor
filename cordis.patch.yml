@@ -1,0 +1,13 @@
+- insert:
+    - id: context-editor
+      name: dsh-context-editor
+      config:
+        # 删除后留一条说明，让模型知道「这里被删过」，而不是看到一段静默跳过的对话
+        placeholder: true
+        placeholderText: '［该上下文已被删除］'
+        placeholderMaxChars: 160
+        # 删除时保留图片/文件附件（引用不销毁，模型仍能读到；聊天记录里原消息也不受影响）
+        keepAttachments: true
+        # 删除时把正文里的 URL 与文件路径摘出来，留在说明里
+        keepLinks: true
+        keepLinksMax: 5

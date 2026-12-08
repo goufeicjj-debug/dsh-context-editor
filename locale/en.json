@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Context editor",
+    "description": "Rewrite or remove any message the model reads in a Session — system prompt, user turns, assistant replies, context injections and tool output — without deleting the transcript and without breaking the conversation.",
+    "detail": "docs/DETAIL.md"
+  }
+}

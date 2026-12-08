@@ -1,0 +1,48 @@
+{
+  "name": "dsh-context-editor",
+  "version": "0.1.1",
+  "private": true,
+  "description": "Edit or remove what the model reads in a DeepSeek Harness session without breaking the conversation, plus WorkBuddy-style mid-turn steering.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/goufeicjj-debug/dsh-context-editor.git"
+  },
+  "type": "module",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "dsh-plugin",
+    "context",
+    "steering",
+    "session"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "test",
+    "icon.svg",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-chat"
+      ]
+    }
+  }
+}
