@@ -60,6 +60,10 @@ session.append(type, data, {
 
 **整体面板**：会话标题旁的「上下文」，一次看完模型可见的每一条，末尾可「补写」一段新上下文。
 
+**删掉的在窗口里怎么显示**
+
+删除只改模型上下文，聊天记录是只追加的历史。所以窗口里：用户气泡被划掉并灰化，助手回复的动作行标 `已从上下文删除`，所有删除说明**合并成一条** `已从上下文删除 N 处（点开查看明细）`——不会一条一条刷满对话。按一次删除就生效，该行随即只剩「恢复原文」，再按也不会重复写入。
+
 **插话（对照 WorkBuddy）**
 
 输入框右侧的「⚡插话」：
@@ -101,8 +105,12 @@ $env:ELECTRON_RUN_AS_NODE=1; & $env:DSH_NODE_EXECUTABLE test\synthetic.mjs
 # 客户端渲染（假 React，直接调组件）
 node test\client-harness.mjs
 
+# 发版自检（不需要运行中的 DSH）
+node test\release-check.mjs
+
 # 以下需要运行中的 DSH，把端口换成自己的
 node test\matrix.mjs       http://127.0.0.1:<port>   # 9 个删除场景
+node test\marks-probe.mjs  http://127.0.0.1:<port>   # 删除幂等 / 窗口标记
 node test\token-cost.mjs   http://127.0.0.1:<port>   # 删除的 token 代价
 node test\steer-probe.mjs  http://127.0.0.1:<port>   # 插话 / 打断
 node test\cache-probe.mjs  http://127.0.0.1:<port>   # 缓存实测
@@ -111,10 +119,12 @@ node test\cache-probe.mjs  http://127.0.0.1:<port>   # 缓存实测
 所有 HTTP 场景都会**新建临时会话**、跑完归档，不触碰既有对话。
 
 - 合成套件 69/69
-- 客户端 23/23
-- 删除场景矩阵 83/83
+- 客户端 15/15
+- 删除场景矩阵 101/101
 - 真机 selftest 21/21
 - 插话真机 7/7
+- 窗口标记 11/11
+- 发版自检 33/33
 
 ## 许可
 

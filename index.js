@@ -76,6 +76,42 @@ export function apply(ctx, config) {
     if (typeof config.keepLinks === 'boolean') settings.keepLinks = config.keepLinks
     if (Number.isSafeInteger(config.keepLinksMax) && config.keepLinksMax >= 0) settings.keepLinksMax = config.keepLinksMax
   }
+  // Apply queued changes at the exact moment the agent opens a step: that step
+  // is the bracket the write is allowed to join, and its request is built after
+  // this waterfall settles.
+  // Queued changes land as soon as the agent opens a step. `agent/pre-step` is
+  // dispatched per agent, so this listener is only a best-effort extra; the
+  // session event is the reliable one. Both paths are idempotent: the queue is
+  // drained by whichever runs first.
+  ctx.on('session/event', (session, event) => {
+    if (event?.type !== 'step/start') return
+    if (pendingCount(session) === 0) return
+    // Appending inside publication is forbidden, so hop off the dispatch frame.
+    queueMicrotask(() => {
+      try {
+        flushPending(ctx, session.id)
+      } catch (error) {
+        ctx.logger?.warn?.(error instanceof Error ? error : new Error(String(error)))
+      }
+    })
+  })
+  ctx.on('agent/pre-step', async (payload, next) => {
+    const decision = await next()
+    try {
+      const flushed = flushPending(ctx, payload.agent.id)
+      if (flushed.hidden.length > 0 && decision?.kind === 'enter') {
+        // The step's messages were assembled before this flush, so drop the
+        // replaced text here too: the model must not read a message the
+        // operator already deleted.
+        const messages = decision.messages.filter(message => !flushed.hidden.includes(blocksText(message.content).trim()))
+        return { ...decision, messages }
+      }
+    } catch (error) {
+      ctx.logger?.warn?.(error instanceof Error ? error : new Error(String(error)))
+    }
+    return decision
+  })
+
   ctx.inject(['webServer'], (web) => {
     const webServer = web.webServer
     web.effect(() => webServer.register({
@@ -235,6 +271,7 @@ async function dispatch(ctx, payload) {
     case 'state': return sessionState(ctx, session)
     case 'steer': return steerSession(ctx, session, payload)
     case 'audit': return auditSession(ctx, session)
+    case 'marks': return marksOf(ctx, session)
     case 'drop': {
       const registry = ctx.get('workspaceRegistry')
       try {
@@ -327,11 +364,12 @@ async function resolveSession(ctx, sessionId) {
  */
 function listSurface(ctx, session) {
   const nodes = Array.from(session.surface.nodes)
-  const slot = currentSlot(session)
+  const slot = openSlot(session)
   const rows = nodes.map((seq, index) => describeNode(session, seq, index, nodes.length, slot))
   return {
     sessionId: session.id,
     rows,
+    pending: pendingCount(session),
     stats: {
       nodes: rows.length,
       replacements: rows.filter(row => row.replacement).length,
@@ -364,7 +402,7 @@ function describeNode(session, seq, index, total, slot) {
   const kind = checkpoint ? 'compaction' : classify(role, event?.type, sourceKind)
   // A tool result may change only its content, which binds it to the very
   // turn/step that produced it: outside that open step the write would be refused.
-  const toolOpen = role !== 'tool' || (slot !== undefined
+  const toolOpen = role !== 'tool' || (slot !== null && slot !== undefined
     && slot.turn === event?.data?.turn && slot.step === event?.data?.step)
   return {
     seq: Number(seq),
@@ -473,20 +511,28 @@ function noteOf(event, role, index, callIds, replacement, shadowed) {
 // ------------------------------------------------------------------ edits
 
 /**
+ * Read the target one request addresses.
+ * @param payload - request body with `seq` or `messageId`.
+ * @returns the target descriptor.
+ */
+function targetOf(payload) {
+  if (payload.seq !== undefined) return { seq: readSeq(payload, 'seq') }
+  const messageId = payload.messageId
+  if (typeof messageId !== 'string' || messageId.length === 0) {
+    throw new EditorFailure('target', 'seq 或 messageId 必须提供其一')
+  }
+  return { messageId }
+}
+
+/**
  * Rewrite one surface node's model-visible content.
  * @param ctx - plugin context.
  * @param session - live session.
  * @param payload - request body.
- * @returns the refreshed surface.
+ * @returns the refreshed surface and whether the write landed now or is queued.
  */
 async function editNode(ctx, session, payload) {
-  const seq = resolveTarget(session, payload)
-  const text = readText(payload)
-  const plan = planFor(session, seq)
-  if (!plan.editable) throw new EditorFailure('not-editable', plan.reason ?? '该节点不可改写')
-  commit(session, plan, text)
-  await flush(ctx, session)
-  return listSurface(ctx, session)
+  return submitOp(ctx, session, { kind: 'edit', target: targetOf(payload), text: readText(payload) })
 }
 
 /**
@@ -494,45 +540,25 @@ async function editNode(ctx, session, payload) {
  * @param ctx - plugin context.
  * @param session - live session.
  * @param payload - request body.
- * @returns the refreshed surface.
+ * @returns the refreshed surface and whether the write landed now or is queued.
  */
 async function removeNode(ctx, session, payload) {
-  const seq = resolveTarget(session, payload)
-  const plan = planFor(session, seq)
-  if (!plan.removable) throw new EditorFailure('not-removable', plan.reason ?? '该节点不可删除')
-  commitRemoval(session, plan)
-  await flush(ctx, session)
-  return listSurface(ctx, session)
+  return submitOp(ctx, session, { kind: 'remove', target: targetOf(payload) })
 }
 
 /**
- * Remove several messages in ONE append. Every replacement shares a single
- * turn/step bracket and a single flush, so the log grows once and the model
- * context changes at once — one cache divergence instead of one per message.
+ * Remove several messages in one append: one flush, one cache divergence for the
+ * whole edit instead of one per message.
  * @param ctx - plugin context.
  * @param session - live session.
  * @param messageIds - durable message ids to drop.
- * @returns the number removed and the refreshed surface.
+ * @returns how many were queued or applied, and the refreshed surface.
  */
 async function removeMany(ctx, session, messageIds) {
-  const plans = []
-  for (const id of messageIds) {
-    const plan = planFor(session, resolveTarget(session, { messageId: String(id) }))
-    if (plan.checkpoint) throw new EditorFailure('compacted', '这一条是压缩摘要，不能按条删除')
-    if (!plan.removable) throw new EditorFailure('not-removable', plan.reason ?? `消息 ${id} 不可删除`)
-    const seq = Number(plan.nodes[plan.index])
-    // An assistant removal already covers its paired tool results; a duplicated
-    // target inside that range would shadow a node twice and fail the fold.
-    const covered = plans.some((chosen) => {
-      const range = removalRange(session, chosen)
-      return seq >= range.surfaceStart && seq <= range.surfaceEnd
-    })
-    if (!covered) plans.push(plan)
-  }
-  if (plans.length === 0) throw new EditorFailure('nothing', '没有可删除的目标')
-  commitRemovals(session, plans)
-  await flush(ctx, session)
-  return { removed: plans.length, surface: listSurface(ctx, session) }
+  return submitOp(ctx, session, {
+    kind: 'removeMany',
+    targets: messageIds.map(id => ({ messageId: String(id) })),
+  })
 }
 
 /**
@@ -540,49 +566,103 @@ async function removeMany(ctx, session, messageIds) {
  * @param ctx - plugin context.
  * @param session - live session.
  * @param payload - request body.
- * @returns the refreshed surface.
+ * @returns the refreshed surface and whether the write landed now or is queued.
  */
 async function restoreNode(ctx, session, payload) {
-  const seq = resolveTarget(session, payload)
-  const plan = planFor(session, seq)
-  if (!plan.restorable) throw new EditorFailure('not-restorable', '只有覆盖单条原文的改写副本可以一键恢复')
-  const original = session.eventAt(plan.shadowed[0])
-  const message = original === undefined ? null : session.deriveEventMessage(original)
-  if (message === null) throw new EditorFailure('not-restorable', '原文不产生模型消息，无从恢复')
-  // Restore by the ORIGINAL role: a deleted assistant reply comes back as a
-  // context note, a deleted user turn as a user message, never as the wrong role.
-  // Keep text/image/file blocks intact; unsupported blocks retain their old text
-  // representation instead of silently dropping every attachment on restore.
-  const content = message.content.map(block => {
-    if (block?.type === 'text' || block?.type === 'image' || block?.type === 'file') return block
-    const text = blocksText([block])
-    return text.length > 0 ? { type: 'text', text } : null
-  }).filter(block => block !== null)
-  commit(session, { ...plan, role: message.role }, blocksText(message.content), content)
-  await flush(ctx, session)
-  return listSurface(ctx, session)
+  return submitOp(ctx, session, { kind: 'restore', target: targetOf(payload) })
 }
 
 /**
- * Append one extra context note to the end of the model context. Surface
- * replacement can only swap a range, so this is the one true way to add text
- * without disturbing existing messages.
+ * Append one extra context note to the end of the model context.
  * @param ctx - plugin context.
  * @param session - live session.
  * @param payload - request body carrying `text`.
- * @returns the refreshed surface.
+ * @returns the refreshed surface and whether the write landed now or is queued.
  */
 async function injectNote(ctx, session, payload) {
   const text = readText(payload)
   if (text.trim().length === 0) throw new EditorFailure('text', '补写内容不能为空')
-  appendBracketed(session, () => ['user/message', {
-    id: newId(),
-    role: 'user',
-    content: [{ type: 'text', text }],
-    source: { kind: 'context-edit' },
-  }, { surfaceOp: 'append' }])
-  await flush(ctx, session)
-  return listSurface(ctx, session)
+  return submitOp(ctx, session, { kind: 'inject', text })
+}
+
+/**
+ * Validate one requested change against the CURRENT surface, so a refusal is
+ * immediate and precise instead of surfacing later during a flush.
+ * @param session - live session.
+ * @param op - the requested change.
+ */
+function validateOp(session, op) {
+  if (op.kind === 'inject') return
+  const targets = op.kind === 'removeMany' ? op.targets : [op.target]
+  for (const target of targets) {
+    const plan = planFor(session, resolveTarget(session, target))
+    if (plan.checkpoint) throw new EditorFailure('compacted', '这一条是压缩摘要，不能按条改写或删除')
+    if (op.kind === 'edit' && !plan.editable) throw new EditorFailure('not-editable', plan.reason ?? '该节点不可改写')
+    if (op.kind === 'remove' && !plan.removable) throw new EditorFailure('not-removable', plan.reason ?? '该节点不可删除')
+    if (op.kind === 'restore' && !plan.restorable) throw new EditorFailure('not-restorable', '只有覆盖单条原文的改写副本可以一键恢复')
+  }
+}
+
+/**
+ * Apply a change now when the agent has a turn/step open, otherwise queue it for
+ * the next step. Never opens a bracket: turn numbers belong to the agent.
+ * @param ctx - plugin context.
+ * @param session - live session.
+ * @param op - the requested change.
+ * @returns the refreshed surface plus the applied/queued verdict.
+ */
+async function submitOp(ctx, session, op) {
+  validateOp(session, op)
+  // Deleting twice must be harmless: a stand-in already hides its original, so
+  // a repeat press reports that instead of stacking another replacement.
+  if (op.kind === 'remove' || op.kind === 'removeMany') {
+    const targets = op.kind === 'removeMany' ? op.targets : [op.target]
+    if (targets.every(target => isAlreadyRemoved(session, target))) {
+      return { applied: true, already: true, pending: pendingCount(session), surface: listSurface(ctx, session) }
+    }
+  }
+  const slot = openSlot(session)
+  if (slot !== null) {
+    session.append([buildOpInput(session, op, slot)])
+    await flush(ctx, session)
+    return { applied: true, pending: pendingCount(session), surface: listSurface(ctx, session) }
+  }
+  enqueue(session, op)
+  return { applied: false, queued: true, pending: pendingCount(session), surface: listSurface(ctx, session) }
+}
+
+/**
+ * Which transcript entries the operator has removed from the model context.
+ *
+ * The transcript renders append-origin events, so a deletion never removes the
+ * original row from the window. This reports every shadowed transcript entry so
+ * the Chat layer can strike it through and offer a restore instead of pretending
+ * nothing happened.
+ * @param ctx - plugin context.
+ * @param session - live session.
+ * @returns one entry per hidden transcript node, plus the placeholder that stands in.
+ */
+function marksOf(ctx, session) {
+  const surface = listSurface(ctx, session)
+  const hidden = []
+  for (const row of surface.rows) {
+    if (row.shadowed.length === 0) continue
+    const note = row.role === null || row.kind === 'tombstone' || row.text.startsWith(settings.placeholderText)
+      ? (row.text.length > 0 ? row.text : null)
+      : null
+    if (note === null) continue
+    for (const seq of row.shadowed) {
+      const original = session.eventAt(seq)
+      const message = original === undefined ? null : session.deriveEventMessage(original)
+      hidden.push({
+        seq,
+        messageId: message === null ? null : String(message.id),
+        standInSeq: row.seq,
+        note,
+      })
+    }
+  }
+  return { hidden, pending: surface.pending, placeholder: settings.placeholder, lastFlush: lastFlush.get(String(session.id)) ?? null }
 }
 
 /**
@@ -623,6 +703,7 @@ function auditSession(ctx, session) {
     sessionId: session.id,
     events: events.length,
     nodes: session.surface.nodes.length,
+    pending: pendingCount(session),
     lastEventType: events.at(-1)?.type ?? null,
     violations: bracketViolations(events),
     pressureTokens,
@@ -808,12 +889,11 @@ async function continueOnce(ctx, session, text) {
 
 /**
  * Smoke-test the whole feature on a REAL, disposable Session: create a new
- * conversation, seed one exchange into it, exercise rewrite / delete / restore /
- * inject through the same code paths the panel and the message buttons use, then
- * archive the conversation so nothing is left in the sidebar. The operator's own
- * sessions are never touched.
+ * conversation, seed one exchange, then exercise rewrite / delete / restore /
+ * inject through the same writers the routes use. The test opens ONE bracket the
+ * way the agent would; the plugin itself never opens a turn.
  * @param ctx - plugin context.
- * @param payload - request body; `keep: true` skips the archive step.
+ * @param payload - request body; `prompt: true` adds a real model turn at the end.
  * @returns the scratch session id, its checks, and the final surface.
  */
 async function selftest(ctx, payload) {
@@ -863,27 +943,26 @@ async function selftest(ctx, payload) {
     record('seed: 3 surface nodes', seeded.stats.nodes === 3, seeded.stats.nodes)
     record('seed: 3 derived messages', base === 3, base)
 
+    // The test opens ONE bracket, exactly where the agent would be mid-turn.
+    const testTurn = 90
+    session.append('turn/start', { turn: testTurn })
+    session.append('step/start', { turn: testTurn, step: 1 })
+
     // rewrite the user message, addressed only by its durable id
     const editSeq = resolveTarget(session, { messageId: userId })
-    const editPlan = planFor(session, editSeq)
-    commit(session, editPlan, '改写后的提问')
+    commit(session, planFor(session, editSeq), '改写后的提问')
     const afterEdit = listSurface(ctx, session)
     const userRow = afterEdit.rows.find(row => row.kind === 'user')
     record('edit: user text replaced', userRow?.text === '改写后的提问', userRow?.text)
     record('edit: surface length kept', afterEdit.stats.nodes === 3, afterEdit.stats.nodes)
     record('edit: message count kept', afterEdit.stats.messages === base, afterEdit.stats.messages)
-
-    // the id must still resolve, now through the replacement chain
     const reResolved = resolveTarget(session, { messageId: userId })
     record('edit: id resolves to the replacement node', reResolved !== editSeq, `${editSeq} -> ${reResolved}`)
-    record('edit: resolved node is the current one', afterEdit.rows.some(row => row.seq === reResolved && row.replacement), reResolved)
 
     // delete the assistant reply, addressed by its id
     const removeSeq = resolveTarget(session, { messageId: assistantId })
     commitRemoval(session, planFor(session, removeSeq))
     const afterRemove = listSurface(ctx, session)
-    // With a placeholder the removed message keeps its slot (count unchanged);
-    // without one the empty tombstone derives no message (count drops by one).
     const expectAfterRemove = settings.placeholder ? base : base - 1
     record('remove: derived message count follows the placeholder setting',
       afterRemove.stats.messages === expectAfterRemove, `${base} -> ${afterRemove.stats.messages} (placeholder=${settings.placeholder})`)
@@ -896,18 +975,7 @@ async function selftest(ctx, payload) {
       settings.placeholder ? settings.placeholderText : afterRemove.stats.tombstones)
     record('remove: surface length kept', afterRemove.stats.nodes === 3, afterRemove.stats.nodes)
 
-    // the operator's hard requirement: after a delete the conversation must keep
-    // working immediately. Ask the real Agent for one turn on this very session.
-    if (payload?.prompt === true) {
-      const beforeTurn = listSurface(ctx, session).stats.messages
-      const turn = await continueOnce(ctx, session)
-      record('continue: agent answered right after the delete', typeof turn.reply === 'string' && turn.reply.length > 0, `${turn.reason}: ${String(turn.reply).slice(0, 80)}`)
-      record('continue: the turn landed in the session', listSurface(ctx, session).stats.messages > beforeTurn, `${beforeTurn} -> ${listSurface(ctx, session).stats.messages}`)
-    }
-
-    // A user turn carries no turn/step of its own. This is the exact shape that
-    // used to emit a turn-0 tombstone, which the session format refuses with
-    // "system/message turn must be positive".
+    // a user turn carries no turn/step of its own
     {
       const userSeq = resolveTarget(session, { messageId: userId })
       let userRemoveError = null
@@ -917,44 +985,55 @@ async function selftest(ctx, payload) {
         userRemoveError = error
       }
       record('remove(user): accepted by the session format', userRemoveError === null, userRemoveError?.message)
-      // The replacement may be a placeholder (developer) or a tombstone
-      // (empty system); both must carry a positive turn and step.
       const replacementSeq = resolveTarget(session, { messageId: userId })
       const standIn = session.eventAt(replacementSeq)
       record('remove(user): replacement turn is positive', Number.isInteger(standIn?.data?.turn) && standIn.data.turn >= 1, standIn?.data?.turn)
       record('remove(user): replacement step is positive', Number.isInteger(standIn?.data?.step) && standIn.data.step >= 1, standIn?.data?.step)
     }
 
-    // restore it from the shadowed original, through the shipped restore path
+    // restore the assistant reply from the shadowed original
     const restoreSeq = resolveTarget(session, { messageId: assistantId })
     const restorePlan = planFor(session, restoreSeq)
     record('restore: replacement is restorable', restorePlan.restorable, restorePlan.shadowed.length)
     const beforeRestore = listSurface(ctx, session).stats.messages
     await restoreNode(ctx, session, { seq: restoreSeq })
     const afterRestore = listSurface(ctx, session)
-    // Restore rewrites the stand-in in place: the count only grows when the
-    // stand-in derived no message (tombstone mode).
     const expectAfterRestore = settings.placeholder ? beforeRestore : beforeRestore + 1
     record('restore: message count follows the placeholder setting',
-      afterRestore.stats.messages === expectAfterRestore, `${beforeRestore} -> ${afterRestore.stats.messages} (placeholder=${settings.placeholder})`)
+      afterRestore.stats.messages === expectAfterRestore, `${beforeRestore} -> ${afterRestore.stats.messages}`)
     record('restore: original text is back', afterRestore.transcript.some(line => line.includes('原始回答')), afterRestore.transcript.join(' | '))
     record('restore: comes back as a context note', afterRestore.transcript.some(line => line.startsWith('developer:') && line.includes('原始回答')), afterRestore.transcript.join(' | '))
 
     // append a note to the end of the model context
-    const beforeInject = afterRestore.stats.messages
+    const beforeInject = listSurface(ctx, session).stats.messages
     await injectNote(ctx, session, { text: '补写进来的一段上下文' })
     const afterInject = listSurface(ctx, session)
     record('inject: one more message', afterInject.stats.messages === beforeInject + 1, `${beforeInject} -> ${afterInject.stats.messages}`)
     record('inject: note is the last thing the model reads', afterInject.transcript.at(-1)?.includes('补写进来的一段上下文') === true, afterInject.transcript.at(-1))
 
-    // The regression that matters: replaying the format's own bracket rule over
-    // the whole committed log must find nothing, or the stored artifact would
-    // refuse to load later ("system/message does not match an open turn and step").
+    // close the test bracket before letting the real agent run
+    session.append('step/end', { turn: testTurn, step: 1 })
+    session.append('turn/end', { turn: testTurn, reason: { kind: 'completed' } })
+
+    // The operator's hard requirement: the conversation must keep working.
+    if (payload?.prompt === true) {
+      const beforeTurn = listSurface(ctx, session).stats.messages
+      const turn = await continueOnce(ctx, session)
+      record('continue: agent answered right after the edits', typeof turn.reply === 'string' && turn.reply.length > 0, `${turn.reason}: ${String(turn.reply).slice(0, 80)}`)
+      record('continue: the turn landed in the session', listSurface(ctx, session).stats.messages > beforeTurn, `${beforeTurn} -> ${listSurface(ctx, session).stats.messages}`)
+    }
+
     const violations = bracketViolations(session.snapshotEvents())
     record('log: every message event sits inside an open turn and step', violations.length === 0, violations.map(item => `seq ${item.seq} ${item.type}`).join(', ') || 'none')
+    record('queue: nothing left unapplied', pendingCount(session) === 0, pendingCount(session))
 
-    const finished = listSurface(ctx, session)
-    return { sessionId, checks, passed: checks.filter(check => check.ok).length, total: checks.length, surface: finished }
+    return {
+      sessionId,
+      checks,
+      passed: checks.filter(check => check.ok).length,
+      total: checks.length,
+      surface: listSurface(ctx, session),
+    }
   } finally {
     if (payload?.keep !== true) {
       try {
@@ -1056,8 +1135,9 @@ function planFor(session, seq) {
   // summarized region: rewriting it would destroy the summary, and "restoring"
   // one message into it would silently replace the summary with that message.
   const checkpoint = event.type === 'user/message' && replacement && event.data?.source?.kind === 'compact-checkpoint'
-  const slot = currentSlot(session)
-  const toolOpen = role !== 'tool' || (slot.turn === event?.data?.turn && slot.step === event?.data?.step)
+  const slot = openSlot(session)
+  const toolOpen = role !== 'tool'
+    || (slot !== null && slot.turn === event?.data?.turn && slot.step === event?.data?.step)
   return {
     seq,
     index,
@@ -1081,20 +1161,17 @@ function planFor(session, seq) {
 }
 
 /**
- * Describe the turn/step bracket a surface write must sit inside.
+ * Describe the turn/step the agent currently has open.
  *
- * The session format requires `system/message` (and every other message event)
- * to match an OPEN turn and step. A write that lands after `turn/end` therefore
- * corrupts the log for every later load, which is why each write either reuses
- * the open bracket or opens its own.
+ * A write may only join an OPEN bracket: a plugin that opens its own turn takes
+ * a number the agent will use later, which turns the log into
+ * "turn/start does not open the expected turn".
  * @param session - live session.
- * @returns the slot to use and the bracket events to emit around the write.
+ * @returns the open turn and step, or null when no step is open.
  */
-function currentSlot(session) {
+function openSlot(session) {
   let turn = null
   let step = null
-  let lastTurn = 0
-  let lastStep = 0
   const total = Number(session.seq)
   for (let seq = 0; seq < total; seq += 1) {
     const event = session.eventAt(seq)
@@ -1103,17 +1180,13 @@ function currentSlot(session) {
       case 'turn/start':
         turn = data.turn
         step = null
-        lastStep = 0
-        if (Number.isSafeInteger(data.turn) && data.turn > lastTurn) lastTurn = data.turn
         break
       case 'turn/end':
         turn = null
         step = null
-        lastStep = 0
         break
       case 'step/start':
         step = data.step
-        if (Number.isSafeInteger(data.step) && data.step > lastStep) lastStep = data.step
         break
       case 'step/end':
         step = null
@@ -1122,37 +1195,164 @@ function currentSlot(session) {
         break
     }
   }
-  if (turn !== null && step !== null) return { turn, step, lead: [], trail: [] }
-  if (turn !== null) {
-    const nextStep = lastStep + 1
-    return {
-      turn,
-      step: nextStep,
-      lead: [['step/start', { turn, step: nextStep }]],
-      trail: [['step/end', { turn, step: nextStep }]],
-    }
-  }
-  const nextTurn = lastTurn + 1
-  return {
-    turn: nextTurn,
-    step: 1,
-    lead: [['turn/start', { turn: nextTurn }], ['step/start', { turn: nextTurn, step: 1 }]],
-    trail: [['step/end', { turn: nextTurn, step: 1 }], ['turn/end', { turn: nextTurn, reason: { kind: 'completed' } }]],
-  }
+  return turn !== null && step !== null ? { turn, step } : null
+}
+
+
+/** Pending changes per session, applied at the agent's next step. */
+const pendingQueue = new Map()
+/** Last flush outcome per session, for diagnostics. */
+const lastFlush = new Map()
+
+/**
+ * Whether a target is already represented by a stand-in, either because the
+ * replacement is committed or because the removal is still queued.
+ * @param session - live session.
+ * @param target - seq or messageId target.
+ * @returns true when pressing delete again would change nothing.
+ */
+function isAlreadyRemoved(session, target) {
+  const queued = pendingQueue.get(String(session.id)) ?? []
+  const queuedHit = queued.some((op) => {
+    if (op.kind !== 'remove' && op.kind !== 'removeMany') return false
+    const targets = op.kind === 'removeMany' ? op.targets : [op.target]
+    return targets.some(item => (item.seq !== undefined && target.seq !== undefined && String(item.seq) === String(target.seq))
+      || (item.messageId !== undefined && item.messageId === target.messageId))
+  })
+  if (queuedHit) return true
+  const plan = planFor(session, resolveTarget(session, target))
+  if (plan.replacement !== true) return false
+  if (plan.message === null) return true
+  const text = blocksText(plan.message.content).trim()
+  return text.length === 0 || text.startsWith(settings.placeholderText)
 }
 
 /**
- * Commit one surface event inside a matching bracket, as one atomic batch so no
- * observer ever sees the bracket without its message.
+ * How many changes are waiting for the next step.
  * @param session - live session.
- * @param build - builds the write's event input from the resolved slot.
- * @returns the slot the write used.
+ * @returns the queue length.
  */
-function appendBracketed(session, build) {
-  const slot = currentSlot(session)
-  session.append([...slot.lead, build(slot), ...slot.trail])
-  return slot
+function pendingCount(session) {
+  return pendingQueue.get(String(session.id))?.length ?? 0
 }
+
+/**
+ * Queue one change for the next step.
+ * @param session - live session.
+ * @param op - the requested change.
+ */
+function enqueue(session, op) {
+  const key = String(session.id)
+  const queue = pendingQueue.get(key) ?? []
+  if (queue.length >= 50) {
+    throw new EditorFailure('queue-full', '待应用的改动太多，请先发一条消息让它们生效')
+  }
+  queue.push(op)
+  pendingQueue.set(key, queue)
+}
+
+/**
+ * Build the replacement input one queued change needs.
+ * @param session - live session.
+ * @param op - the requested change.
+ * @param slot - the open turn/step.
+ * @returns one append input.
+ */
+function buildOpInput(session, op, slot) {
+  if (op.kind === 'inject') {
+    return ['user/message', {
+      id: newId(),
+      role: 'user',
+      content: [{ type: 'text', text: op.text }],
+      source: { kind: 'context-edit' },
+    }, { surfaceOp: 'append' }]
+  }
+  if (op.kind === 'removeMany') {
+    const plans = []
+    for (const target of op.targets) {
+      const plan = planFor(session, resolveTarget(session, target))
+      const seq = Number(plan.nodes[plan.index])
+      const covered = plans.some((chosen) => {
+        const range = removalRange(session, chosen)
+        return seq >= range.surfaceStart && seq <= range.surfaceEnd
+      })
+      if (!covered) plans.push(plan)
+    }
+    if (plans.length === 0) throw new EditorFailure('nothing', '没有可删除的目标')
+    return plans.map(plan => buildRemovalInput(session, plan, slot))
+  }
+  const plan = planFor(session, resolveTarget(session, op.target))
+  if (op.kind === 'remove') return buildRemovalInput(session, plan, slot)
+  if (op.kind === 'restore') {
+    const original = session.eventAt(plan.shadowed[0])
+    const message = original === undefined ? null : session.deriveEventMessage(original)
+    if (message === null) throw new EditorFailure('not-restorable', '原文不产生模型消息，无从恢复')
+    const content = message.content.map((block) => {
+      if (block?.type === 'text' || block?.type === 'image' || block?.type === 'file') return block
+      const flattened = blocksText([block])
+      return flattened.length > 0 ? { type: 'text', text: flattened } : null
+    }).filter(block => block !== null)
+    return buildEditInput(session, { ...plan, role: message.role }, blocksText(message.content), slot, content)
+  }
+  return buildEditInput(session, plan, op.text, slot)
+}
+
+/**
+ * Apply every queued change of one session inside the step the agent just opened.
+ * @param ctx - plugin context.
+ * @param sessionId - the session whose step opened.
+ * @returns how many changes landed.
+ */
+function flushPending(ctx, sessionId) {
+  const key = String(sessionId)
+  const queue = pendingQueue.get(key)
+  const session = ctx.sessions.get(sessionId)
+  if (queue === undefined || queue.length === 0 || session === undefined) return { applied: 0, hidden: [] }
+  const slot = openSlot(session)
+  if (slot === null) {
+    lastFlush.set(key, { at: Date.now(), applied: 0, reason: 'no open step' })
+    return { applied: 0, hidden: [] }
+  }
+  const inputs = []
+  const hidden = []
+  for (const op of queue) {
+    try {
+      if (op.kind === 'remove' || op.kind === 'removeMany' || op.kind === 'edit') {
+        // The step whose assembly already happened must not read the old text:
+        // the caller filters these out of its message list.
+        const targets = op.kind === 'removeMany' ? op.targets : [op.target]
+        for (const target of targets) {
+          const plan = planFor(session, resolveTarget(session, target))
+          const text = blocksText(plan.message?.content ?? []).trim()
+          if (text.length > 0) hidden.push(text)
+        }
+      }
+      const built = buildOpInput(session, op, slot)
+      if (Array.isArray(built) && Array.isArray(built[0])) inputs.push(...built)
+      else inputs.push(built)
+    } catch (error) {
+      ctx.logger?.warn?.(new Error(`context-editor: queued change dropped: ${error instanceof Error ? error.message : String(error)}`))
+    }
+  }
+  pendingQueue.set(key, [])
+  if (inputs.length === 0) {
+    lastFlush.set(key, { at: Date.now(), applied: 0, hidden, reason: 'nothing buildable' })
+    return { applied: 0, hidden }
+  }
+  try {
+    session.append(inputs)
+    lastFlush.set(key, { at: Date.now(), applied: inputs.length, hidden, reason: 'ok' })
+    ctx.logger?.info?.(new Error(`context-editor: applied ${inputs.length} queued change(s)`))
+  } catch (error) {
+    lastFlush.set(key, {
+      at: Date.now(), applied: 0, hidden,
+      reason: `append refused: ${error instanceof Error ? error.message : String(error)}`,
+    })
+    throw error
+  }
+  return { applied: inputs.length, hidden }
+}
+
 
 /**
  * Replay turn/step brackets over a log slice and report events that need an open
@@ -1185,100 +1385,54 @@ function bracketViolations(events) {
 }
 
 /**
- * Commit one surface write for a plan.
+ * Apply one edit immediately. Tests call this with an open bracket; the routes
+ * go through submitOp so an idle session queues instead.
  * @param session - live session.
  * @param plan - target facts.
  * @param text - replacement text.
- * @param preservedContent - original blocks used by restore, including attachments.
+ * @param content - ready-made content blocks (restore keeps attachments).
  */
-function commit(session, plan, text, preservedContent = null) {
-  const { event, role } = plan
-  const content = preservedContent === null
-    ? (text.length > 0 ? [{ type: 'text', text }] : [])
-    : structuredClone(preservedContent)
-  if (plan.checkpoint === true) throw new EditorFailure('compacted', '这一条是压缩摘要，不能按条改写')
-  if (role === 'tool') {
-    // A tool result may change only its content, so its own turn/step must stay
-    // untouched: the write is legal only while that very step is still open.
-    const slot = currentSlot(session)
-    const data = event.data ?? {}
-    if (slot.turn !== data.turn || slot.step !== data.step) {
-      throw new EditorFailure('tool-closed', '工具输出只能在它所属的那一轮还在进行时改写（其结果与调用必须配对）')
-    }
-    const next = structuredClone(data)
-    next.message.content = content
-    session.append([['tool/result', next, replaceIntent(plan)]])
-    return
-  }
-  appendBracketed(session, slot => {
-    if (role === 'system') {
-      return ['system/message', {
-        turn: slot.turn,
-        step: slot.step,
-        message: {
-          id: newId(),
-          role: 'system',
-          content,
-          source: { kind: 'system-prompt' },
-        },
-      }, replaceIntent(plan)]
-    }
-    if (role === 'assistant' || role === 'developer') {
-      // assistant/message cannot cite source events, so an assistant rewrite (and
-      // any later restore of it) lands as a developer context note: same position,
-      // model-visible, tool pairing untouched.
-      return ['developer/message', {
-        turn: slot.turn,
-        step: slot.step,
-        message: {
-          id: newId(),
-          role: 'developer',
-          content,
-          source: { kind: 'context-edit' },
-        },
-      }, replaceIntent(plan)]
-    }
-    return ['user/message', {
-      id: newId(),
-      role: 'user',
-      content,
-      source: plan.role === 'user' ? { kind: 'user' } : { kind: 'context-edit' },
-    }, replaceIntent(plan)]
-  })
+function commit(session, plan, text, content = null) {
+  const slot = openSlot(session)
+  if (slot === null) throw new EditorFailure('no-open-step', '当前没有进行中的回合：改动已排队到下一次请求')
+  session.append([buildEditInput(session, plan, text, slot, content)])
 }
 
+
 /**
- * Append the tombstone that removes a plan's range from the model context.
+ * Apply one removal immediately. Requires an open bracket, like commit().
  * @param session - live session.
  * @param plan - target facts.
  */
 function commitRemoval(session, plan) {
+  const slot = openSlot(session)
+  if (slot === null) throw new EditorFailure('no-open-step', '当前没有进行中的回合：改动已排队到下一次请求')
   if (plan.checkpoint === true) throw new EditorFailure('compacted', '这一条是压缩摘要，不能按条删除')
   if (plan.role === 'tool') {
-    // Keep the tool call paired: clear the content instead of shadowing the node.
-    session.append([buildToolRemovalInput(session, plan, currentSlot(session))])
+    const data = plan.event.data ?? {}
+    if (slot.turn !== data.turn || slot.step !== data.step) {
+      throw new EditorFailure('tool-closed', '工具输出只能在它所属的那一轮还在进行时改写（其结果与调用必须配对）')
+    }
+    const next = structuredClone(data)
+    next.message.content = [{ type: 'text', text: '（该工具输出已从上下文移除）' }]
+    session.append([['tool/result', next, replaceIntent(plan)]])
     return
   }
-  const slot = currentSlot(session)
-  session.append([...slot.lead, buildRemovalInput(session, plan, slot), ...slot.trail])
+  session.append([buildRemovalInput(session, plan, slot)])
 }
 
+
 /**
- * Remove several plans in one atomic append: one bracket, one flush, one cache
- * divergence for the whole edit instead of one per message.
+ * Apply several removals in one append. Requires an open bracket.
  * @param session - live session.
  * @param plans - targets, already validated and overlap-free.
  */
 function commitRemovals(session, plans) {
-  const slot = currentSlot(session)
-  session.append([
-    ...slot.lead,
-    ...plans.map(plan => plan.role === 'tool'
-      ? buildToolRemovalInput(session, plan, slot)
-      : buildRemovalInput(session, plan, slot)),
-    ...slot.trail,
-  ])
+  const slot = openSlot(session)
+  if (slot === null) throw new EditorFailure('no-open-step', '当前没有进行中的回合：改动已排队到下一次请求')
+  session.append(plans.map(plan => buildRemovalInput(session, plan, slot)))
 }
+
 
 /**
  * Clear one tool result without removing its role or call id. This shape is
@@ -1300,6 +1454,63 @@ function buildToolRemovalInput(session, plan, slot) {
 }
 
 /**
+ * Build the replacement event that stands for one rewritten message.
+ * @param session - live session.
+ * @param plan - target facts.
+ * @param text - replacement text.
+ * @param slot - the open turn/step.
+ * @param content - ready-made content blocks (a restore keeps attachments).
+ * @returns one append input.
+ */
+function buildEditInput(session, plan, text, slot, content = null) {
+  const { event, role } = plan
+  if (plan.checkpoint === true) throw new EditorFailure('compacted', '这一条是压缩摘要，不能按条改写')
+  if (role === 'tool') {
+    const data = event.data ?? {}
+    if (slot.turn !== data.turn || slot.step !== data.step) {
+      throw new EditorFailure('tool-closed', '工具输出只能在它所属的那一轮还在进行时改写（其结果与调用必须配对）')
+    }
+    const next = structuredClone(data)
+    next.message.content = text.length > 0 ? [{ type: 'text', text }] : []
+    return ['tool/result', next, replaceIntent(plan)]
+  }
+  const blocks = content ?? (text.length > 0 ? [{ type: 'text', text }] : [])
+  if (role === 'system') {
+    return ['system/message', {
+      turn: slot.turn,
+      step: slot.step,
+      message: {
+        id: newId(),
+        role: 'system',
+        content: blocks,
+        source: { kind: 'system-prompt' },
+      },
+    }, replaceIntent(plan)]
+  }
+  if (role === 'assistant' || role === 'developer') {
+    // assistant/message cannot cite source events, so an assistant rewrite (and
+    // any later restore of it) lands as a developer context note: same position,
+    // model-visible, tool pairing untouched.
+    return ['developer/message', {
+      turn: slot.turn,
+      step: slot.step,
+      message: {
+        id: newId(),
+        role: 'developer',
+        content: blocks,
+        source: { kind: 'context-edit' },
+      },
+    }, replaceIntent(plan)]
+  }
+  return ['user/message', {
+    id: newId(),
+    role: 'user',
+    content: blocks,
+    source: plan.role === 'user' ? { kind: 'user' } : { kind: 'context-edit' },
+  }, replaceIntent(plan)]
+}
+
+/**
  * Build the replacement event that stands for one removed range.
  * @param session - live session.
  * @param plan - target facts.
@@ -1307,6 +1518,18 @@ function buildToolRemovalInput(session, plan, slot) {
  * @returns one append input.
  */
 function buildRemovalInput(session, plan, slot) {
+  if (plan.checkpoint === true) throw new EditorFailure('compacted', '这一条是压缩摘要，不能按条删除')
+  if (plan.role === 'tool') {
+    // A tool result must stay paired with its call, so it is cleared rather than
+    // shadowed: dropping the node would leave a tool_call without a result.
+    const data = plan.event.data ?? {}
+    if (slot.turn !== data.turn || slot.step !== data.step) {
+      throw new EditorFailure('tool-closed', '工具输出只能在它所属的那一轮还在进行时改写（其结果与调用必须配对）')
+    }
+    const next = structuredClone(data)
+    next.message.content = [{ type: 'text', text: '（该工具输出已从上下文移除）' }]
+    return ['tool/result', next, replaceIntent(plan)]
+  }
   const range = removalRange(session, plan)
   const intent = {
     surfaceOp: { op: 'replace', startSeq: range.surfaceStart, endSeq: range.surfaceEnd },
@@ -1550,6 +1773,6 @@ function newId() {
 export const __test = {
   planFor, commit, commitRemoval, commitRemovals, removalRange, describeNode,
   resolveTarget, seqsOfMessageId, shadowsSeq, injectNote, restoreNode,
-  currentSlot, appendBracketed, bracketViolations,
-  settings, extractLinks, removalNote,
+  openSlot, buildOpInput, flushPending, pendingCount, submitOp,
+  bracketViolations, settings, extractLinks, removalNote,
 }

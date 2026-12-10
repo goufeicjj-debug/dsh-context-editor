@@ -1,6 +1,6 @@
 {
   "name": "dsh-context-editor",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "description": "Edit or remove what the model reads in a DeepSeek Harness session without breaking the conversation, plus WorkBuddy-style mid-turn steering.",
   "repository": {

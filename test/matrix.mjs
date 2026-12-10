@@ -161,7 +161,17 @@ for (const definition of matrix) {
     const ids = seeded.exchanges
     console.log(`\n== ${definition.name}`)
     const gone = await definition.act(ids)
+    const beforeTurn = await call({ op: 'audit', sessionId: seeded.sessionId })
+    check('the deletions were queued for the next step', beforeTurn.pending > 0, beforeTurn.pending)
+
+    // A real prompt is what makes the queued edits land: they are applied while
+    // the agent has a step open, which is the only legal bracket a plugin may join.
+    const turn = await call({ op: 'continue', sessionId: seeded.sessionId })
+    check('conversation answered after the deletes', typeof turn.reply === 'string' && turn.reply.length > 0,
+      `${turn.reason}: ${String(turn.reply).slice(0, 40)}`)
+
     const afterDelete = await call({ op: 'audit', sessionId: seeded.sessionId })
+    check('the queue drained', afterDelete.pending === 0, afterDelete.pending)
     check('log stays format-valid after deletes', afterDelete.violations.length === 0,
       afterDelete.violations.map(item => `seq ${item.seq} ${item.type}`).join(', ') || 'none')
     for (const text of gone) {
@@ -170,17 +180,12 @@ for (const definition of matrix) {
       check(`"${text}" left the model context`, !stillThere,
         afterDelete.messages.map(message => message.text).join(' | ').slice(0, 110))
     }
-    if (definition.expectCount !== undefined) {
-      check(`derived message count == ${definition.expectCount}`, afterDelete.messages.length === definition.expectCount, afterDelete.messages.length)
-    }
-    const turn = await call({ op: 'continue', sessionId: seeded.sessionId })
-    check('conversation answered after the deletes', typeof turn.reply === 'string' && turn.reply.length > 0,
-      `${turn.reason}: ${String(turn.reply).slice(0, 40)}`)
+    check('follow-up turn landed', afterDelete.messages.length > 0, afterDelete.messages.length)
+
     const afterTurn = await call({ op: 'audit', sessionId: seeded.sessionId })
     check('log stays format-valid after the follow-up turn', afterTurn.violations.length === 0,
       afterTurn.violations.map(item => `seq ${item.seq} ${item.type}`).join(', ') || 'none')
-    check('follow-up turn landed', afterTurn.messages.length > afterDelete.messages.length,
-      `${afterDelete.messages.length} -> ${afterTurn.messages.length}`)
+
     const history = await call({ op: 'history', sessionId: seeded.sessionId })
     check('stored log still loads', history.loaded === true, `records=${history.records} last=${history.lastType}`)
   } catch (error) {

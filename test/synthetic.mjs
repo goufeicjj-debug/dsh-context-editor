@@ -75,6 +75,12 @@ const seqOf = (index) => Number(session.surface.nodes[index])
 
 console.log(`surface: [${before.join(', ')}]  messages=${beforeMessages.length}\n`)
 
+// The plugin never opens a turn — that is the agent's job. The tests join one,
+// exactly where the agent would be mid-turn.
+const bracketTurn = 90
+session.append('turn/start', { turn: bracketTurn })
+session.append('step/start', { turn: bracketTurn, step: 1 })
+
 // --- A. rewrite a user message ------------------------------------------
 {
   const seq = seqOf(1)
@@ -211,6 +217,9 @@ console.log(`surface: [${before.join(', ')}]  messages=${beforeMessages.length}\
 }
 
 // --- I. durable message ids survive repeated rewrites -------------------
+// Case G closed its own turn, so join a fresh bracket for the writes below.
+session.append('turn/start', { turn: bracketTurn + 1 })
+session.append('step/start', { turn: bracketTurn + 1, step: 1 })
 {
   const userId = id('u9')
   session.append('user/message', {

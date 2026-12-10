@@ -58,6 +58,11 @@ window.__ModuleLoader__.load({
         roles: { system: '系统', user: '用户', assistant: '助手', tool: '工具', context: '上下文', tombstone: '已移除', compaction: '压缩摘要' },
         transcript: '模型将读到的最后几条消息',
         saved: '已提交，模型上下文已更新',
+        gone: '已从上下文删除',
+        goneSummary: (n) => `已从上下文删除 ${n} 处（点开查看明细）`,
+        contextRow: '上下文注入',
+        expand: '展开',
+        collapse: '收起',
         rewritten: '已在上下文中改写',
         removedText: '已从上下文移除',
         restored: '已恢复原文',
@@ -98,6 +103,11 @@ window.__ModuleLoader__.load({
         roles: { system: 'System', user: 'User', assistant: 'Assistant', tool: 'Tool', context: 'Context', tombstone: 'Removed' },
         transcript: 'Last messages the model will read',
         saved: 'Applied; the model context is updated',
+        gone: 'Removed from context',
+        goneSummary: (n) => `${n} context entries removed (click to inspect)`,
+        contextRow: 'Context injection',
+        expand: 'Expand',
+        collapse: 'Collapse',
         rewritten: 'Rewritten in the model context',
         removedText: 'Removed from the model context',
         restored: 'Original restored',
@@ -152,6 +162,20 @@ window.__ModuleLoader__.load({
 .dsh-ce-status[data-error="true"]{color:var(--dsw-alias-state-error-primary);}
 .dsh-ce-status[data-ok="true"]{color:var(--dsw-alias-state-success-primary);}
 .dsh-ce-userrow{display:flex;flex-direction:column;align-items:flex-end;gap:6px;}
+.dsh-ce-gone-body{opacity:.55;text-decoration:line-through;text-decoration-thickness:1px;}
+.dsh-ce-gone-body *{text-decoration:line-through;}
+.dsh-ce-gonechip{font-size:11px;font-weight:600;padding:1px 7px;border-radius:999px;
+ background:color-mix(in srgb, var(--dsw-alias-state-error-primary) 14%, transparent);
+ color:var(--dsw-alias-state-error-primary);border:1px solid var(--dsw-alias-state-error-primary);}
+.dsh-ce-ctxrow{display:flex;flex-direction:column;gap:2px;padding:2px 0;}
+.dsh-ce-ctxhead{display:flex;align-items:center;gap:6px;padding:0;border:none;background:none;cursor:pointer;
+ color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;text-align:left;}
+.dsh-ce-ctxhead:hover{color:var(--dsw-alias-label-primary);}
+.dsh-ce-caret{width:12px;display:inline-block;color:var(--dsw-alias-label-tertiary);}
+.dsh-ce-ctxlabel{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:60vw;}
+.dsh-ce-ctxpreview{margin:0 0 0 18px;color:var(--dsw-alias-label-tertiary);font-size:12px;
+ overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.dsh-ce-ctxbody{margin-left:18px;}
 .dsh-ce-msgtools{display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;opacity:.78;transition:opacity 120ms ease;}
 .dsh-ce-msgtools:hover{opacity:1;}
 .dsh-ce-msgtools[data-tone="inline"]{justify-content:flex-start;margin-top:6px;opacity:.9;}
@@ -226,6 +250,64 @@ window.__ModuleLoader__.load({
       return DICT[locale] ?? DICT.zh
     }
 
+    /** Marks per session: which transcript entries were removed from context. */
+    const marksStore = new Map()
+    /** One subscriber set and one poller per session, however many rows read them. */
+    const markSubscribers = new Map()
+    const markPollers = new Map()
+
+    /**
+     * Read the removal marks of one Session and notify its subscribers.
+     * @param sessionId - target Session.
+     * @returns the hidden entries (empty when unavailable).
+     */
+    async function refreshMarks(sessionId) {
+      if (typeof fetch !== 'function' || sessionId === undefined || sessionId === null) return []
+      try {
+        const value = await callHost({ op: 'marks', sessionId })
+        const hidden = Array.isArray(value?.hidden) ? value.hidden : []
+        const key = String(sessionId)
+        const previous = marksStore.get(key) ?? []
+        marksStore.set(key, hidden)
+        const changed = hidden.length !== previous.length
+          || hidden.some((item, index) => String(item.seq) !== String(previous[index]?.seq))
+        if (changed) {
+          for (const listener of Array.from(markSubscribers.get(key) ?? [])) listener(hidden)
+        }
+        return hidden
+      } catch {
+        return marksStore.get(String(sessionId)) ?? []
+      }
+    }
+
+    /**
+     * Subscribe to one Session's marks with a single shared poller.
+     * @param sessionId - target Session.
+     * @returns the current hidden entries.
+     */
+    function useMarks(sessionId) {
+      const key = sessionId === undefined || sessionId === null ? null : String(sessionId)
+      const [hidden, setHidden] = React.useState(() => (key === null ? [] : marksStore.get(key) ?? []))
+      React.useEffect(() => {
+        if (key === null) return undefined
+        let set = markSubscribers.get(key)
+        if (set === undefined) {
+          set = new Set()
+          markSubscribers.set(key, set)
+        }
+        set.add(setHidden)
+        if (!markPollers.has(key)) {
+          const tick = () => { void refreshMarks(key) }
+          tick()
+          markPollers.set(key, window.setInterval(tick, 5000))
+        }
+        return () => {
+          set.delete(setHidden)
+        }
+      }, [key])
+      return hidden
+    }
+
     /**
      * Call the Host half.
      * @param payload - operation request.
@@ -265,7 +347,7 @@ window.__ModuleLoader__.load({
      * @param props - session, durable message id, dictionary, and row tone.
      */
     function MessageTools(props) {
-      const { sessionId, messageId, t, tone = 'user', time, initialText = '' } = props
+      const { sessionId, messageId, t, tone = 'user', time, initialText = '', deleted = false } = props
       const [info, setInfo] = React.useState(null)
       const [editing, setEditing] = React.useState(false)
       const [draft, setDraft] = React.useState('')
@@ -274,6 +356,17 @@ window.__ModuleLoader__.load({
       const [confirming, setConfirming] = React.useState(false)
 
       if (sessionId === undefined || messageId === undefined) return null
+
+      // Read the model-side facts once, so the row shows its true state (already
+      // deleted, restorable) without the operator pressing anything first.
+      React.useEffect(() => {
+        if (sessionId === undefined || messageId === undefined) return undefined
+        let alive = true
+        callHost({ op: 'resolve', sessionId, messageId })
+          .then((value) => { if (alive) setInfo(value) })
+          .catch(() => {})
+        return () => { alive = false }
+      }, [sessionId, messageId])
 
       const fail = (error) => {
         setStatus({ text: t.failed(error instanceof Error ? error.message : String(error)), error: true })
@@ -363,25 +456,33 @@ window.__ModuleLoader__.load({
       const clock = typeof time === 'number'
         ? h('span', { className: 'dsh-ce-clock' }, new Date(time).toLocaleTimeString())
         : null
-      const chip = info?.replacement === true
-        ? h('span', { className: 'dsh-ce-chip' }, t.edit)
-        : null
+      // Once removed, the row says so and offers only the way back: pressing
+      // delete again cannot remove anything more.
+      const isGone = deleted === true || (info?.replacement === true && info?.restorable !== true && /^［该上下文已被删除］/.test(String(info?.text ?? '')))
+      const chip = isGone
+        ? h('span', { className: 'dsh-ce-gonechip' }, t.gone)
+        : info?.replacement === true
+          ? h('span', { className: 'dsh-ce-chip' }, t.edit)
+          : null
 
       return h('div', { className: 'dsh-ce-msgtools', 'data-tone': tone },
         tone === 'user' ? clock : null,
         tone === 'user' ? h(CopyButton, { text: info?.text ?? initialText, t }) : null,
         chip,
-        h('button', {
-          type: 'button', className: 'dsh-ce-mini', disabled: busy, title: t.edit, onClick: openEditor,
-        }, t.edit),
-        h('button', {
-          type: 'button', className: 'dsh-ce-mini', 'data-tone': 'danger', disabled: busy, title: t.remove, onClick: remove,
-        }, confirming ? t.confirm : t.remove),
-        info?.restorable === true
-          ? h('button', {
-            type: 'button', className: 'dsh-ce-mini', 'data-tone': 'primary', disabled: busy, title: t.restore, onClick: restore,
-          }, t.restore)
-          : null,
+        isGone
+          ? ((info === null || info?.restorable === true)
+            ? h('button', {
+              type: 'button', className: 'dsh-ce-mini', 'data-tone': 'primary', disabled: busy, title: t.restore, onClick: restore,
+            }, t.restore)
+            : null)
+          : [
+            h('button', {
+              key: 'edit', type: 'button', className: 'dsh-ce-mini', disabled: busy, title: t.edit, onClick: openEditor,
+            }, t.edit),
+            h('button', {
+              key: 'remove', type: 'button', className: 'dsh-ce-mini', 'data-tone': 'danger', disabled: busy, title: t.remove, onClick: remove,
+            }, confirming ? t.confirm : t.remove),
+          ],
         status === null ? null : h('span', {
           className: 'dsh-ce-status',
           'data-error': status.error === true ? 'true' : undefined,
@@ -465,9 +566,17 @@ window.__ModuleLoader__.load({
         }))
         : null
 
+      const hidden = useMarks(props?.sessionId)
+      const mark = hidden.find(item => Number(item.seq) === Number(data.seq))
+      const isGone = mark !== undefined
+
       return h('div', { className: 'dsh-ce-userrow' },
         h(React.Fragment, null, label),
-        h(React.Fragment, null, body ?? h('div', { className: 'dsh-ce-text' }, prepared.text)),
+        h('div', {
+          className: isGone ? 'dsh-ce-gone-body' : undefined,
+          title: isGone ? t.gone : undefined,
+        },
+        body ?? h('div', { className: 'dsh-ce-text' }, prepared.text)),
         h(MessageTools, {
           sessionId: props?.sessionId,
           // The node keeps the durable id across rewrites; the Host maps it back.
@@ -475,6 +584,7 @@ window.__ModuleLoader__.load({
           time: data.time,
           initialText: prepared.text,
           tone: 'user',
+          deleted: isGone,
           t,
         }))
     }
@@ -485,12 +595,87 @@ window.__ModuleLoader__.load({
      */
     function AssistantActions(props) {
       const t = useDict()
-      return h(MessageTools, {
-        sessionId: props?.sessionId,
-        messageId: props?.messageId,
-        tone: 'inline',
-        t,
-      })
+      const hidden = useMarks(props?.sessionId)
+      const messageId = props?.messageId === undefined ? null : String(props.messageId)
+      const mark = messageId === null ? undefined : hidden.find(item => item.messageId === messageId)
+      return h(React.Fragment, null,
+        h(MessageTools, {
+          sessionId: props?.sessionId,
+          messageId: props?.messageId,
+          tone: 'inline',
+          deleted: mark !== undefined,
+          t,
+        }))
+    }
+
+    /**
+     * Context rows. Deletion notes are folded into ONE summary row: a long
+     * conversation can carry dozens of them, and each is a row the operator does
+     * not want to read. Genuine injections keep their own compact row.
+     * @param props - chat node props for the `context` kind.
+     */
+    function ContextNodeRow(props) {
+      const t = useDict()
+      const node = props?.node
+      const data = node?.data ?? {}
+      const seq = Number(data.seq ?? node?.anchorSeq ?? -1)
+      const hidden = useMarks(props?.sessionId)
+      const [open, setOpen] = React.useState(false)
+
+      // Stand-in seqs identify the notes this plugin wrote for a removal; several
+      // removed entries can share one stand-in when a range was taken at once.
+      const notes = []
+      const standIns = new Set()
+      for (const item of hidden) {
+        const standIn = Number(item.standInSeq)
+        if (!standIns.has(standIn)) {
+          standIns.add(standIn)
+          if (typeof item.note === 'string' && item.note.length > 0) notes.push(item.note)
+        }
+      }
+      const isDeletion = standIns.has(seq)
+      if (isDeletion) {
+        const last = standIns.size === 0 ? -1 : Math.max(...standIns)
+        if (seq !== last) return null
+        return h('div', { className: 'dsh-ce-ctxrow', 'data-kind': 'gone' },
+          h('button', {
+            type: 'button',
+            className: 'dsh-ce-ctxhead',
+            onClick: () => setOpen(value => !value),
+          },
+          h('span', { className: 'dsh-ce-caret' }, open ? '▾' : '▸'),
+          h('span', { className: 'dsh-ce-gonechip' }, t.goneSummary(standIns.size))),
+          open
+            ? h('div', { className: 'dsh-ce-ctxbody' },
+              notes.map((note, index) => h('p', { key: index, className: 'dsh-ce-text' }, note)))
+            : null)
+      }
+
+      const text = (data.content ?? [])
+        .filter(block => block?.type === 'text' && typeof block.text === 'string')
+        .map(block => block.text)
+        .join('\n')
+        .trim()
+      const label = data.producer?.label ?? data.source?.kind ?? 'context'
+      if (text.length === 0) {
+        // Keep the row visible rather than swallowing an injection that carries
+        // no text: the shipped renderer would still show its label.
+        return h('div', { className: 'dsh-ce-ctxrow', 'data-kind': 'injection' },
+          h('div', { className: 'dsh-ce-ctxhead' },
+            h('span', { className: 'dsh-ce-caret' }, '·'),
+            h('span', { className: 'dsh-ce-ctxlabel' }, `${t.contextRow} · ${label}`)))
+      }
+      return h('div', { className: 'dsh-ce-ctxrow', 'data-kind': 'injection' },
+        h('button', {
+          type: 'button',
+          className: 'dsh-ce-ctxhead',
+          onClick: () => setOpen(value => !value),
+        },
+        h('span', { className: 'dsh-ce-caret' }, open ? '▾' : '▸'),
+        h('span', { className: 'dsh-ce-ctxlabel' }, `${t.contextRow} · ${label}`)),
+        open
+          ? h('div', { className: 'dsh-ce-ctxbody' }, h('p', { className: 'dsh-ce-text' }, text))
+          : h('p', { className: 'dsh-ce-ctxpreview' }, text.length > 96 ? `${text.slice(0, 96)}…` : text))
     }
 
     /**
@@ -774,6 +959,15 @@ window.__ModuleLoader__.load({
 
     return {
       inject: ['slots'],
+      /** Test seam: lets an out-of-process harness seed the marks cache. */
+      __test: {
+        setMarks(sessionId, hidden) {
+          marksStore.set(String(sessionId), Array.isArray(hidden) ? hidden : [])
+        },
+        marksOf(sessionId) {
+          return marksStore.get(String(sessionId)) ?? []
+        },
+      },
       /**
        * Register every seat.
        * @param ctx - client context.
@@ -787,8 +981,9 @@ window.__ModuleLoader__.load({
             localeService.register('context-editor', 'zh', DICT.zh)
             localeService.register('context-editor', 'en', DICT.en)
           } catch { /* the dictionaries are a nicety, not a dependency */ }
-        }        // Each seat registers on its own: a seat the host refuses must not cost
-        // the other three (least of all the panel and the assistant row).
+        }
+        // Each seat registers on its own: a seat the host refuses must not cost
+        // the other ones (least of all the panel and the assistant row).
         const seats = [
           {
             id: 'user bubble',
@@ -797,6 +992,13 @@ window.__ModuleLoader__.load({
               key: 'user',
               children: { 'conversation.chat.user.before': { kind: 'chain', scope: 'session' } },
             }, UserNodeRow)),
+          },
+          {
+            id: 'context rows',
+            open: () => slots.inject('conversation.chat.node', () => slots.register({
+              name: 'conversation.chat.node',
+              key: 'context',
+            }, ContextNodeRow)),
           },
           {
             id: 'assistant actions',
