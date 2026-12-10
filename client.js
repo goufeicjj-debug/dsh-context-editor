@@ -161,7 +161,8 @@ window.__ModuleLoader__.load({
 .dsh-ce-status{padding:4px 0 0;font-size:11.5px;color:var(--dsw-alias-label-secondary);white-space:pre-wrap;}
 .dsh-ce-status[data-error="true"]{color:var(--dsw-alias-state-error-primary);}
 .dsh-ce-status[data-ok="true"]{color:var(--dsw-alias-state-success-primary);}
-.dsh-ce-userrow{display:flex;flex-direction:column;align-items:flex-end;gap:6px;}
+.dsh-ce-userrow{display:flex;flex-direction:column;align-items:flex-end;gap:6px;width:100%;min-width:0;}
+.dsh-ce-bodywrap{display:flex;justify-content:flex-end;width:100%;min-width:0;align-self:stretch;}
 .dsh-ce-gone-body{opacity:.55;text-decoration:line-through;text-decoration-thickness:1px;}
 .dsh-ce-gone-body *{text-decoration:line-through;}
 .dsh-ce-gonechip{font-size:11px;font-weight:600;padding:1px 7px;border-radius:999px;
@@ -572,8 +573,11 @@ window.__ModuleLoader__.load({
 
       return h('div', { className: 'dsh-ce-userrow' },
         h(React.Fragment, null, label),
+        // This wrapper must span the whole row: the shipped bubble caps itself at
+        // `82%` of its container, and a shrink-to-fit wrapper makes that
+        // percentage collapse so short messages wrap after one or two glyphs.
         h('div', {
-          className: isGone ? 'dsh-ce-gone-body' : undefined,
+          className: isGone ? 'dsh-ce-bodywrap dsh-ce-gone-body' : 'dsh-ce-bodywrap',
           title: isGone ? t.gone : undefined,
         },
         body ?? h('div', { className: 'dsh-ce-text' }, prepared.text)),

@@ -151,9 +151,13 @@ const userTree = render(userSeat.component({
   renderFactorySlot: () => ({ type: 'factory', props: {} }),
   renderSlotChain: () => null,
 }))
-const body = userTree?.props?.children?.find(child => child?.props?.className === 'dsh-ce-gone-body')
-check('removed user row carries the strike-through class', body !== undefined,
+const body = userTree?.props?.children?.find(child => String(child?.props?.className ?? '').includes('dsh-ce-bodywrap'))
+check('user body sits in a full-width wrapper', body !== undefined,
   userTree?.props?.children?.map(child => child?.props?.className ?? '-').join(','))
+check('removed user row carries the strike-through class',
+  String(body?.props?.className ?? '').includes('dsh-ce-gone-body'), body?.props?.className)
+check('the wrapper spans the row so short bubbles do not wrap',
+  String(userTree?.props?.className ?? '').includes('dsh-ce-userrow'), userTree?.props?.className)
 
 // --- 4. many deletion notes collapse into ONE row ------------------------
 const noteSeqs = [3, 4, 5]
